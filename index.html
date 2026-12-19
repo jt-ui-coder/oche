@@ -216,6 +216,14 @@
         <p id="calText"></p>
       </div>
     </div>
+    <div class="row" id="autoRow">
+      <button class="btn" id="autoBtn" type="button">Scheibe automatisch suchen</button>
+      <button class="btn" id="refineBtn" type="button" hidden>Raster fein anpassen</button>
+    </div>
+    <div class="row" id="rotRow" hidden>
+      <button class="btn small" id="rotL" type="button">20 gegen den Uhrzeigersinn drehen</button>
+      <button class="btn small" id="rotR" type="button">20 im Uhrzeigersinn drehen</button>
+    </div>
     <div class="nudge" id="nudge" aria-label="Punkt fein verschieben">
       <button class="btn small" type="button" data-dx="0" data-dy="-0.5" aria-label="Punkt nach oben">↑</button>
       <button class="btn small" type="button" data-dx="0" data-dy="0.5" aria-label="Punkt nach unten">↓</button>
@@ -232,7 +240,7 @@
         <li>Handy oder iPad fest neben der Scheibe aufstellen, schräg von der Seite. Es darf sich danach nicht mehr bewegen.</li>
         <li>Die Scheibe soll mindestens die Hälfte der Bildbreite füllen. Pfeile müssen von der Seite zu sehen sein.</li>
         <li>Gleichmäßiges Licht ohne Schatten des Werfers auf der Scheibe.</li>
-        <li>Zum Verschieben einen Punkt antippen und ziehen. Die Lupe hilft beim genauen Setzen.</li>
+        <li>Die App sucht die Scheibe selbst. Klappt das nicht, tippe die vier Punkte von Hand an. Die App rastet das Raster danach automatisch auf den Ringen ein.</li>
       </ul>
     </div>
   </section>
@@ -529,6 +537,7 @@
     if (!cam.W || cam.video.readyState < 2) return;
     cam.ctx.drawImage(cam.video, 0, 0, cam.W, cam.H);
     var d = cam.ctx.getImageData(0, 0, cam.W, cam.H).data, g = cam.gray;
+    cam.rgba = d;
     for (var i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
     if (state.screen === 'camera') drawCalView();
     else if (state.screen === 'game' && detector) {
@@ -585,7 +594,13 @@
     var cv = $('#calView'), ctx = cv.getContext('2d');
     ctx.drawImage(cam.work, 0, 0);
     var cal = currentCal();
-    if (cal) drawGrid(ctx, cal, 0.85);
+    if (cal) {
+      drawGrid(ctx, cal, 0.85);
+      var tp = Core.applyH(cal.Hb2i, 0, -190), tr = Math.max(9, cam.W / 55);
+      ctx.beginPath(); ctx.arc(tp[0], tp[1], tr, 0, 7); ctx.fillStyle = '#e6c36e'; ctx.fill();
+      ctx.fillStyle = '#241c05'; ctx.font = '800 ' + Math.round(tr * 1.15) + 'px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('20', tp[0], tp[1] + 1);
+    }
     var rad = Math.max(6, cam.W / 80);
     calPts.forEach(function (p, i) {
       ctx.beginPath(); ctx.arc(p[0], p[1], rad, 0, 7);
@@ -606,14 +621,59 @@
       lp.style.left = p[0] < cam.W / 2 ? 'auto' : '8px'; lp.style.right = p[0] < cam.W / 2 ? '8px' : 'auto';
     } else lp.hidden = true;
   }
+
+  /* Automatische Suche und Einrasten */
+  var autoState = { fit: null, k: 0, busy: false, tries: 0, timer: null, msg: '' };
+  function stopAutoTimer() { clearInterval(autoState.timer); autoState.timer = null; }
+  function applyFit() {
+    calPts = Core.fitPoints(autoState.fit, autoState.k).map(function (p) { return [p[0], p[1]]; });
+    selIdx = 0; saveCalPts();
+  }
+  function runAuto(manual) {
+    if (!cam.W || !cam.rgba || autoState.busy) return;
+    autoState.busy = true; autoState.msg = 'search'; updateCalText();
+    setTimeout(function () {
+      var res = null;
+      try { res = Core.autoCalibrate(cam.rgba, cam.W, cam.H); } catch (e) { res = null; }
+      autoState.busy = false;
+      if (res) { autoState.fit = res.fit; autoState.k = res.k; autoState.msg = 'found'; stopAutoTimer(); applyFit(); }
+      else { autoState.msg = manual ? 'notfound' : 'search'; }
+      updateCalText();
+    }, 40);
+  }
+  function startAutoSearch() {
+    stopAutoTimer(); autoState.tries = 0; autoState.fit = null;
+    autoState.timer = setInterval(function () {
+      if (state.screen !== 'camera' || calPts.length || dragging) { if (state.screen !== 'camera') stopAutoTimer(); return; }
+      if (++autoState.tries > 10) { stopAutoTimer(); autoState.msg = 'notfound'; updateCalText(); return; }
+      runAuto(false);
+    }, 1400);
+    setTimeout(function () { if (!calPts.length) runAuto(false); }, 500);
+  }
+  function refineNow(silent) {
+    if (calPts.length !== 4 || !cam.rgba) return;
+    var res = Core.refineCalibration(cam.rgba, cam.W, cam.H, calPts);
+    if (res.improved) { calPts = res.pts.map(function (p) { return [p[0], p[1]]; }); autoState.fit = null; saveCalPts(); updateCalText(); toast('Raster eingerastet'); }
+    else if (!silent) toast('Das Raster liegt schon gut.');
+  }
+  $('#autoBtn').addEventListener('click', function () { calPts = []; selIdx = -1; autoState.fit = null; autoState.tries = 0; runAuto(true); });
+  $('#refineBtn').addEventListener('click', function () { refineNow(false); });
+  $('#rotL').addEventListener('click', function () { if (!autoState.fit) return; autoState.k = (autoState.k + 9) % 10; applyFit(); updateCalText(); });
+  $('#rotR').addEventListener('click', function () { if (!autoState.fit) return; autoState.k = (autoState.k + 1) % 10; applyFit(); updateCalText(); });
   function updateCalText() {
     var n = calPts.length, cal = currentCal();
     var pins = Core.CAL_ANGLES.map(function (a, i) { return { angle: a, label: String(i + 1), active: n < 4 ? i === n : i === selIdx }; });
     drawBoard($('#calMini'), { pins: pins });
     var t = $('#calText');
-    if (n < 4) t.innerHTML = '<b>Punkt ' + (n + 1) + ' von 4</b><br>Tippe auf den ' + CAL_TEXT[n];
-    else if (!cal) t.innerHTML = '<b>Die Punkte passen nicht zusammen.</b><br>Prüfe die Reihenfolge 1 bis 4 und setze sie auf die genannten Drähte.';
-    else t.innerHTML = '<b>Alle vier Punkte gesetzt.</b><br>Die helle Linie soll genau auf den Ringen und Drähten der Scheibe liegen. Sonst Punkt antippen und nachziehen.';
+    if (autoState.busy) t.innerHTML = '<b>Suche die Scheibe …</b><br>Die Kamera muss die ganze Scheibe sehen.';
+    else if (n === 4 && !cal) t.innerHTML = '<b>Die Punkte passen nicht zusammen.</b><br>Tippe „Scheibe automatisch suchen“ oder setze die Punkte neu.';
+    else if (n === 4 && autoState.fit) t.innerHTML = '<b>Scheibe gefunden.</b><br>Liegt die <b>20</b> oben und das Raster auf den Ringen? Dann starten. Sonst die 20 drehen.';
+    else if (n === 4) t.innerHTML = '<b>Alle vier Punkte gesetzt.</b><br>Das Raster soll auf Ringen und Drähten liegen. Mit „Raster fein anpassen“ rastet es automatisch ein.';
+    else if (autoState.msg === 'notfound' && n === 0) t.innerHTML = '<b>Scheibe nicht gefunden.</b><br>Tippe die Punkte von Hand: <b>Punkt 1</b>: ' + CAL_TEXT[0];
+    else if (n === 0) t.innerHTML = '<b>Suche die Scheibe …</b><br>Du kannst auch gleich selbst tippen: ' + CAL_TEXT[0];
+    else t.innerHTML = '<b>Punkt ' + (n + 1) + ' von 4</b><br>Tippe auf den ' + CAL_TEXT[n];
+    $('#refineBtn').hidden = n !== 4 || !!autoState.fit;
+    $('#rotRow').hidden = !(n === 4 && autoState.fit);
     $('#calStart').disabled = !cal;
     $('#nudge').hidden = selIdx < 0 || !calPts[selIdx];
     $('#calStart').textContent = state.fromGame ? 'Weiterspielen' : 'Spiel starten';
@@ -630,13 +690,17 @@
       if (best >= 0) { selIdx = best; dragOff = [calPts[best][0] - p[0], calPts[best][1] - p[1]]; }
       else if (calPts.length < 4) { calPts.push(p); selIdx = calPts.length - 1; dragOff = [0, 0]; }
       else return;
+      autoState.fit = null; stopAutoTimer();
       dragging = true; updateCalText();
     });
     cv.addEventListener('pointermove', function (e) {
       if (!dragging) return; e.preventDefault();
       var p = pos(e); calPts[selIdx] = [p[0] + dragOff[0], p[1] + dragOff[1]];
     });
-    function up() { if (!dragging) return; dragging = false; saveCalPts(); updateCalText(); }
+    function up() {
+      if (!dragging) return; dragging = false; saveCalPts(); updateCalText();
+      if (calPts.length === 4 && !autoState.fit && !autoState.refined) { autoState.refined = true; refineNow(true); }
+    }
     cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
   })();
   $('#nudge').addEventListener('click', function (e) {
@@ -644,12 +708,13 @@
     calPts[selIdx] = [calPts[selIdx][0] + (+b.dataset.dx), calPts[selIdx][1] + (+b.dataset.dy)];
     saveCalPts(); updateCalText();
   });
-  $('#calReset').addEventListener('click', function () { calPts = []; selIdx = -1; store.set('oche.cal', null); updateCalText(); });
+  $('#calReset').addEventListener('click', function () { calPts = []; selIdx = -1; autoState.fit = null; autoState.refined = false; store.set('oche.cal', null); updateCalText(); startAutoSearch(); });
   $('#camFlip').addEventListener('click', async function () {
     cam.facing = cam.facing === 'environment' ? 'user' : 'environment';
-    if (await camStart()) { loadCalPts(); updateCalText(); }
+    if (await camStart()) { loadCalPts(); updateCalText(); if (!calPts.length) startAutoSearch(); }
   });
   $('#calBack').addEventListener('click', function () {
+    stopAutoTimer();
     if (state.fromGame) { state.fromGame = false; show('game'); armDetectorForTurn(); return; }
     camStop(); show('setup');
   });
@@ -658,12 +723,15 @@
     show('camera');
     requestWake();
     var ok = cam.stream && cam.stream.active ? true : await camStart();
+    autoState.fit = null; autoState.msg = ''; autoState.refined = false;
     if (ok) loadCalPts(); else calPts = [];
     updateCalText();
+    if (ok && !calPts.length) startAutoSearch();
+    else if (ok) setTimeout(function () { refineNow(true); }, 900);
   }
   $('#calStart').addEventListener('click', function () {
     var cal = currentCal(); if (!cal) return;
-    saveCalPts();
+    stopAutoTimer(); saveCalPts();
     if (state.fromGame) { state.fromGame = false; makeDetector(cal); show('game'); armDetectorForTurn(); toast('Kalibrierung übernommen'); return; }
     startGame();
   });

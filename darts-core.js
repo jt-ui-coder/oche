@@ -235,6 +235,17 @@
       return this._evaluate();
     }
 
+    _linkRadius() {
+      const cal = this.cal, c0 = applyH(cal.Hb2i, 0, 0);
+      let rb = 0;
+      for (let k = 0; k < 4; k++) {
+        const t = k * Math.PI / 2, p = applyH(cal.Hb2i, 170 * Math.sin(t), -170 * Math.cos(t));
+        rb += Math.hypot(p[0] - c0[0], p[1] - c0[1]);
+      }
+      rb /= 4;
+      return Math.max(3, Math.min(25, Math.round(0.12 * rb)));
+    }
+
     _evaluate() {
       const w = this.w, h = this.h, N = this.N, o = this.opts;
       const cur = this.cur, ref = this.ref, mask = this.mask, thr = o.thr;
@@ -250,30 +261,59 @@
       if (cnt < o.minArea) return [];
       if (cnt / N > o.bigFrac) { this.bigChange = true; return [{ type: 'bigchange', frac: cnt / N }]; }
 
-      dilate(mask, this.dmask, this.tmp, w, h, 2);
       const lab = this.lab, dmask = this.dmask, known = this.known, stack = this.stack;
-      lab.fill(0);
-      let id = 0, best = null;
-      for (let s = 0; s < N; s++) {
-        if (!dmask[s] || lab[s]) continue;
-        id++;
-        let sp = 0, raw = 0, dil = 0, kn = 0;
-        stack[sp++] = s; lab[s] = id;
-        while (sp > 0) {
-          const p = stack[--sp];
-          dil++; if (mask[p]) raw++; if (known[p]) kn++;
-          const x = p % w;
-          if (x > 0 && dmask[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack[sp++] = p - 1; }
-          if (x < w - 1 && dmask[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack[sp++] = p + 1; }
-          if (p >= w && dmask[p - w] && !lab[p - w]) { lab[p - w] = id; stack[sp++] = p - w; }
-          if (p < N - w && dmask[p + w] && !lab[p + w]) { lab[p + w] = id; stack[sp++] = p + w; }
+      const label = function (m, minPix) {
+        // Zusammenhängende Bereiche in m (mit lab als Ergebnis); liefert Liste {id, raw, dil}
+        lab.fill(0);
+        const list = [];
+        let id = 0;
+        for (let s = 0; s < N; s++) {
+          if (!m[s] || lab[s]) continue;
+          id++;
+          let sp = 0, raw = 0, dil = 0;
+          stack[sp++] = s; lab[s] = id;
+          while (sp > 0) {
+            const p = stack[--sp];
+            dil++; if (mask2[p]) raw++;
+            const x = p % w;
+            if (x > 0 && m[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack[sp++] = p - 1; }
+            if (x < w - 1 && m[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack[sp++] = p + 1; }
+            if (p >= w && m[p - w] && !lab[p - w]) { lab[p - w] = id; stack[sp++] = p - w; }
+            if (p < N - w && m[p + w] && !lab[p + w]) { lab[p + w] = id; stack[sp++] = p + w; }
+          }
+          list.push({ id: id, raw: raw, dil: dil });
         }
-        if (raw >= o.minArea && dil <= o.maxFrac * N && (!best || raw > best.raw)) best = { id: id, raw: raw, dil: dil, kn: kn };
-      }
+        return list;
+      };
+      // A) feine Bereiche finden, kleine Sprenkel verwerfen
+      const mask2 = this.mask2 || (this.mask2 = new Uint8Array(N));
+      mask2.set(mask);
+      dilate(mask, dmask, this.tmp, w, h, 2);
+      const piecesA = label(dmask, 0);
+      const keep = new Uint8Array(piecesA.length + 2);
+      piecesA.forEach(function (p) { if (p.raw >= 12) keep[p.id] = 1; });
+      const labA = new Int32Array(lab);
+      let kept = 0;
+      for (let i = 0; i < N; i++) { mask2[i] = mask[i] && keep[labA[i]] ? 1 : 0; kept += mask2[i]; }
+      if (kept < o.minArea) return [];
+      // B) Teile eines Pfeils (Barrel, Schaft, Flight) zu einem Bereich verbinden
+      dilate(mask2, dmask, this.tmp, w, h, this._linkRadius());
+      const pieces = label(dmask, 0);
+      let best = null;
+      pieces.forEach(function (p) { if (p.raw >= o.minArea && p.raw <= o.maxFrac * N * 0.5 && (!best || p.raw > best.raw)) best = p; });
       if (!best) return [];
-      const pix = [];
-      for (let p = 0; p < N; p++) if (lab[p] === best.id) pix.push(p);
+      const rawPix = [];
+      for (let p = 0; p < N; p++) if (lab[p] === best.id && mask2[p]) rawPix.push(p);
 
+      const fill = function (pix, v) {
+        for (let k = 0; k < pix.length; k++) {
+          const x0 = pix[k] % w, y0 = (pix[k] / w) | 0;
+          for (let yy = Math.max(0, y0 - 2); yy <= Math.min(h - 1, y0 + 2); yy++)
+            for (let xx = Math.max(0, x0 - 2); xx <= Math.min(w - 1, x0 + 2); xx++) known[yy * w + xx] = v;
+        }
+      };
+      let kn = 0;
+      for (let k = 0; k < rawPix.length; k++) if (known[rawPix[k]]) kn++;
       let backToEmpty = false;
       if (this.emptyRef) {
         // Sieht die Stelle wieder aus wie die leere Scheibe? Dann wurde ein Pfeil entfernt.
@@ -282,20 +322,18 @@
         for (let i = 0; i < N; i++) s2 += cur[i] - er[i];
         const off2 = Math.round(s2 / N);
         let acc = 0;
-        for (let k = 0; k < pix.length; k++) acc += Math.abs(cur[pix[k]] - er[pix[k]] - off2);
-        backToEmpty = acc / pix.length < 0.45 * thr;
+        for (let k = 0; k < rawPix.length; k++) acc += Math.abs(cur[rawPix[k]] - er[rawPix[k]] - off2);
+        backToEmpty = acc / rawPix.length < 0.45 * thr;
       }
-      if (backToEmpty || best.kn / best.dil > 0.5) {
+      if (backToEmpty || kn / rawPix.length > 0.5) {
         // Ein bekannter Pfeil wurde herausgezogen
         ref.set(cur);
-        for (let k = 0; k < pix.length; k++) known[pix[k]] = 0;
+        fill(rawPix, 0);
         return [{ type: 'removed' }];
       }
-      const rawPix = [];
-      for (let k = 0; k < pix.length; k++) if (mask[pix[k]]) rawPix.push(pix[k]);
       const tip = this._findTip(rawPix);
       ref.set(cur);
-      for (let k = 0; k < pix.length; k++) known[pix[k]] = 1;
+      fill(rawPix, 1);
       const d = scoreAt(tip.board[0], tip.board[1]);
       return [{ type: 'dart', dart: d, board: tip.board, img: tip.img, ends: tip.ends, elong: tip.elong, area: best.raw }];
     }
@@ -342,6 +380,250 @@
       }
       return { img: pick === 1 ? e1 : e2, board: pick === 1 ? b1 : b2, ends: [e1, e2], elong: Math.sqrt(l1 / l2) };
     }
+  }
+
+
+  /* ---------- Automatische Kalibrierung ---------- */
+  // Parametrisierung: Scheibenkoordinaten (u,v) = (x,y)/170 mm  ->  Bild
+  //   x = (p0*u + p1*v + p4) / (p6*u + p7*v + 1),  y = (p2*u + p3*v + p5) / (...)
+  function acMap(p, u, v) {
+    const d = p[6] * u + p[7] * v + 1;
+    return [(p[0] * u + p[1] * v + p[4]) / d, (p[2] * u + p[3] * v + p[5]) / d];
+  }
+  function bilinear(m, w, h, x, y) {
+    if (x < 0) x = 0; else if (x > w - 1.001) x = w - 1.001;
+    if (y < 0) y = 0; else if (y > h - 1.001) y = h - 1.001;
+    const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+    return (m[i] * (1 - fx) + m[i + 1] * fx) * (1 - fy) + (m[i + w] * (1 - fx) + m[i + w + 1] * fx) * fy;
+  }
+  function boxBlur(src, w, h, r, tmp, out) {
+    const d = 2 * r + 1;
+    for (let y = 0; y < h; y++) {
+      const o = y * w; let s = 0;
+      for (let k = -r; k <= r; k++) s += src[o + Math.min(w - 1, Math.max(0, k))];
+      for (let x = 0; x < w; x++) {
+        tmp[o + x] = s / d;
+        s += src[o + Math.min(w - 1, x + r + 1)] - src[o + Math.max(0, x - r)];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let k = -r; k <= r; k++) s += tmp[Math.min(h - 1, Math.max(0, k)) * w + x];
+      for (let y = 0; y < h; y++) {
+        out[y * w + x] = s / d;
+        s += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x];
+      }
+    }
+  }
+  // Proben auf der Scheibe: [u, v, Merkmal(0=Farbe rot/grün, 1=hell/dunkel), erwartet(+1/-1)]
+  const AC_SAMPLES = (function () {
+    const s = [];
+    for (let a = 0; a < 180; a++) {
+      const th = a * 2, even = Math.floor(((th + 9) % 360) / 18) % 2 === 0;
+      const sn = Math.sin(th * Math.PI / 180), cs = -Math.cos(th * Math.PI / 180);
+      [103, 166].forEach(function (r) { s.push([r / 170 * sn, r / 170 * cs, 0, even ? 1 : -1]); });
+      [57, 134].forEach(function (r) { s.push([r / 170 * sn, r / 170 * cs, 1, even ? -1 : 1]); });
+    }
+    for (let a = 0; a < 90; a++) {
+      const th = a * 4 * Math.PI / 180, sn = Math.sin(th), cs = -Math.cos(th);
+      s.push([165 / 170 * sn, 165 / 170 * cs, 2, 1]);
+      s.push([175 / 170 * sn, 175 / 170 * cs, 2, -1]);
+    }
+    for (let k = 0; k < 8; k++) { const th = k * Math.PI / 4; s.push([11 / 170 * Math.sin(th), -11 / 170 * Math.cos(th), 0, -1]); }
+    s.push([0, 0, 0, 1]);
+    return s;
+  })();
+
+  function acScore(p, maps, w, h) {
+    const n = [0, 0, 0], se = [0, 0, 0], sf = [0, 0, 0], sff = [0, 0, 0], sef = [0, 0, 0];
+    for (let i = 0; i < AC_SAMPLES.length; i++) {
+      const s = AC_SAMPLES[i], u = s[0], v = s[1];
+      const d = p[6] * u + p[7] * v + 1;
+      if (d < 0.05) return -1;
+      const f = bilinear(maps[s[2] === 2 ? 1 : s[2]], w, h, (p[0] * u + p[1] * v + p[4]) / d, (p[2] * u + p[3] * v + p[5]) / d);
+      const t = s[2], e = s[3];
+      n[t]++; se[t] += e; sf[t] += f; sff[t] += f * f; sef[t] += e * f;
+    }
+    let tot = 0;
+    for (let t = 0; t < 3; t++) {
+      const num = n[t] * sef[t] - se[t] * sf[t];
+      const den = Math.sqrt(Math.max(1e-9, (n[t] * n[t] - se[t] * se[t]) * (n[t] * sff[t] - sf[t] * sf[t])));
+      tot += num / den;
+    }
+    return tot / 3;
+  }
+
+  // Stützpunkte auf 0.8 Radius an den Winkeln der Kalibrierpunkte
+  const AC_ANCH = CAL_ANGLES.map(function (a) { const t = a * Math.PI / 180; return [0.8 * Math.sin(t), -0.8 * Math.cos(t)]; });
+  function paramsToAnchors(p) { return AC_ANCH.map(function (a) { return acMap(p, a[0], a[1]); }); }
+  function anchorsToParams(q) {
+    const H = solveHomography(AC_ANCH, q);
+    return H ? [H[0], H[1], H[3], H[4], H[2], H[5], H[6], H[7]] : null;
+  }
+  function acOptimize(p, levels, w, h, rb, s0) {
+    let q = paramsToAnchors(p).reduce(function (a, pt) { return a.concat(pt); }, []);
+    p = anchorsToParams([[q[0], q[1]], [q[2], q[3]], [q[4], q[5]], [q[6], q[7]]]);
+    let s = s0, cur = -2;
+    function par(v) { return anchorsToParams([[v[0], v[1]], [v[2], v[3]], [v[4], v[5]], [v[6], v[7]]]); }
+    while (s >= 0.2) {
+      const L = s >= rb * 0.03 ? 0 : s >= rb * 0.0065 ? 1 : 2;
+      const maps = levels[L];
+      cur = acScore(p, maps, w, h);
+      for (let sweep = 0; sweep < 60; sweep++) {
+        let improved = false;
+        for (let i = 0; i < 8; i++) {
+          for (let dir = 1; dir >= -1; dir -= 2) {
+            const v = q.slice(); v[i] += dir * s;
+            const pp = par(v); if (!pp) continue;
+            const sc = acScore(pp, maps, w, h);
+            if (sc > cur + 1e-6) { cur = sc; q = v; p = pp; improved = true; break; }
+          }
+        }
+        if (!improved) break;
+      }
+      s /= 2;
+    }
+    return { p: p, score: acScore(p, levels[2], w, h) };
+  }
+
+  function acLevels(rgba, w, h, rb) {
+    const N = w * h, C = new Float32Array(N), L = new Float32Array(N);
+    for (let i = 0, j = 0; i < N; i++, j += 4) { C[i] = rgba[j] - rgba[j + 1]; L[i] = (rgba[j] + rgba[j + 1] + rgba[j + 2]) / 3; }
+    const tmp = new Float32Array(N), radii = [Math.max(2, Math.round(rb * 0.04)), Math.max(1, Math.round(rb * 0.02)), Math.max(1, Math.round(rb * 0.007))];
+    return radii.map(function (r) {
+      const c = new Float32Array(N), l = new Float32Array(N), t2 = new Float32Array(N);
+      boxBlur(C, w, h, r, tmp, t2); boxBlur(t2, w, h, r, tmp, c);
+      boxBlur(L, w, h, r, tmp, t2); boxBlur(t2, w, h, r, tmp, l);
+      return [c, l];
+    });
+  }
+
+  // Erste Schätzung aus den rot/grün gefärbten Pixeln: Mittelpunkt und Form der Scheibe
+  function acInit(rgba, w, h) {
+    const N = w * h, gw = Math.ceil(w / 4), gh = Math.ceil(h / 4);
+    const mask = new Uint8Array(N), grid = new Uint8Array(gw * gh);
+    for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
+      const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+      const red = r > 1.4 * g + 15 && r > 1.4 * b + 15;
+      const green = g > r + 25 && g > b + 8;
+      if (red || green) { mask[i] = 1; grid[(y >> 2) * gw + (x >> 2)] = 1; }
+    }
+    const dg = new Uint8Array(gw * gh), tmpg = new Uint8Array(gw * gh);
+    dilate(grid, dg, tmpg, gw, gh, 4);
+    const lab = new Int32Array(gw * gh), stack = new Int32Array(gw * gh);
+    let id = 0;
+    const comps = [];
+    for (let s = 0; s < gw * gh; s++) {
+      if (!dg[s] || lab[s]) continue;
+      id++; let sp = 0, cnt = 0; stack[sp++] = s; lab[s] = id;
+      while (sp > 0) {
+        const q = stack[--sp]; if (grid[q]) cnt++;
+        const x = q % gw;
+        if (x > 0 && dg[q - 1] && !lab[q - 1]) { lab[q - 1] = id; stack[sp++] = q - 1; }
+        if (x < gw - 1 && dg[q + 1] && !lab[q + 1]) { lab[q + 1] = id; stack[sp++] = q + 1; }
+        if (q >= gw && dg[q - gw] && !lab[q - gw]) { lab[q - gw] = id; stack[sp++] = q - gw; }
+        if (q < gw * (gh - 1) && dg[q + gw] && !lab[q + gw]) { lab[q + gw] = id; stack[sp++] = q + gw; }
+      }
+      comps.push({ id: id, cnt: cnt });
+    }
+    comps.sort(function (a, b) { return b.cnt - a.cnt; });
+    const out = [];
+    for (let ci = 0; ci < comps.length && out.length < 3; ci++) {
+      const cid = comps[ci].id;
+      let n = 0, mx = 0, my = 0;
+      for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++)
+        if (mask[i] && lab[(y >> 2) * gw + (x >> 2)] === cid) { n++; mx += x; my += y; }
+      if (n < 300) continue;
+      mx /= n; my /= n;
+      let sxx = 0, sxy = 0, syy = 0;
+      for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++)
+        if (mask[i] && lab[(y >> 2) * gw + (x >> 2)] === cid) { const dx = x - mx, dy = y - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+      out.push({ cx: mx, cy: my, sxx: sxx / n, sxy: sxy / n, syy: syy / n, n: n });
+    }
+    return out;
+  }
+
+  function rot2(phi, u, v) { const c = Math.cos(phi), s = Math.sin(phi); return [u * c - v * s, u * s + v * c]; }
+
+  // Bildpunkte der vier Kalibrierpunkte; k dreht die Zuordnung der 20 in 36°-Schritten
+  function fitPoints(p, k) {
+    return CAL_ANGLES.map(function (a) {
+      const t = a * Math.PI / 180, r = rot2(k * 36 * Math.PI / 180, Math.sin(t), -Math.cos(t));
+      return acMap(p, r[0], r[1]);
+    });
+  }
+  function fitTopK(p) {
+    // Richtung der 20 am Scheibenmittelpunkt: Jacobi-Matrix der Abbildung bei (0,0)
+    const J = [p[0] - p[4] * p[6], p[1] - p[4] * p[7], p[2] - p[5] * p[6], p[3] - p[5] * p[7]];
+    let best = 0, bd = -Infinity;
+    for (let k = 0; k < 10; k++) {
+      const r = rot2(k * 36 * Math.PI / 180, 0, -1);
+      const dx = J[0] * r[0] + J[1] * r[1], dy = J[2] * r[0] + J[3] * r[1];
+      const up = -dy / Math.hypot(dx, dy);      // 1 = genau nach oben im Bild
+      if (up > bd) { bd = up; best = k; }
+    }
+    return best;
+  }
+
+  // Sucht die Scheibe im Bild. rgba: Uint8ClampedArray (w*h*4). Gibt null zurück, wenn nichts Passendes gefunden wurde.
+  function autoCalibrate(rgba, w, h) {
+    const inits = acInit(rgba, w, h);
+    let best = null;
+    for (let ii = 0; ii < inits.length; ii++) {
+      const r = acFit(rgba, w, h, inits[ii]);
+      if (r && (!best || r.score > best.score)) best = r;
+    }
+    if (!best || best.score < 0.3) return null;
+    const k = fitTopK(best.p);
+    const pts = fitPoints(best.p, k);
+    if (!makeCalibration(pts)) return null;
+    return { pts: pts, score: best.score, fit: best.p, k: k };
+  }
+  function acFit(rgba, w, h, init) {
+    // Zweite Momente eines Rings -> Form der Ellipse
+    const q = 0.3645;
+    const tr = init.sxx + init.syy, dt = Math.sqrt((init.sxx - init.syy) * (init.sxx - init.syy) / 4 + init.sxy * init.sxy);
+    const l1 = tr / 2 + dt, l2 = tr / 2 - dt;
+    if (l2 <= 1 || l1 / l2 > 14) return null;
+    const ang = 0.5 * Math.atan2(2 * init.sxy, init.sxx - init.syy);
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const e1 = Math.sqrt(l1 / q), e2 = Math.sqrt(l2 / q);
+    const A0 = [ca * ca * e1 + sa * sa * e2, ca * sa * (e1 - e2), ca * sa * (e1 - e2), sa * sa * e1 + ca * ca * e2];
+    const rb0 = Math.sqrt(e1 * e2);
+    const levels = acLevels(rgba, w, h, rb0);
+    const cands = [];
+    [0.88, 1.0, 1.14].forEach(function (sc) {
+      for (let d = 0; d < 36; d += 3) {
+        const t = d * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
+        const p = [sc * (A0[0] * c + A0[1] * s), sc * (-A0[0] * s + A0[1] * c), sc * (A0[2] * c + A0[3] * s), sc * (-A0[2] * s + A0[3] * c), init.cx, init.cy, 0, 0];
+        cands.push({ p: p, score: acScore(p, levels[0], w, h), rb: rb0 * sc });
+      }
+    });
+    cands.sort(function (a, b) { return b.score - a.score; });
+    let best = null;
+    for (let i = 0; i < 4 && i < cands.length; i++) {
+      const r = acOptimize(cands[i].p, levels, w, h, cands[i].rb, cands[i].rb * 0.06);
+      if (!best || r.score > best.score) best = r;
+    }
+    return best;
+  }
+
+  // Verfeinert vier ungefähr gesetzte Punkte. Gibt die Eingabe zurück, falls es nicht besser wird.
+  function refineCalibration(rgba, w, h, pts) {
+    const unit = CAL_ANGLES.map(function (a) { const t = a * Math.PI / 180; return [Math.sin(t), -Math.cos(t)]; });
+    const H = solveHomography(unit, pts);
+    if (!H) return { pts: pts, score: 0, improved: false };
+    const p = [H[0], H[1], H[3], H[4], H[2], H[5], H[6], H[7]];
+    let rb = 0;
+    for (let i = 0; i < 4; i++) rb += Math.hypot(pts[i][0] - H[2], pts[i][1] - H[5]);
+    rb /= 4;
+    const levels = acLevels(rgba, w, h, rb);
+    const before = acScore(p, levels[2], w, h);
+    const r = acOptimize(p, levels, w, h, rb, rb * 0.05);
+    if (r.score <= before + 1e-4) return { pts: pts, score: before, improved: false };
+    const np = fitPoints(r.p, 0);
+    if (!makeCalibration(np)) return { pts: pts, score: before, improved: false };
+    return { pts: np, score: r.score, improved: true, before: before };
   }
 
   /* ---------- Checkout-Vorschläge ---------- */
@@ -563,6 +845,7 @@
     makeDart: makeDart, scoreAt: scoreAt, dartLabel: dartLabel, aimPoint: aimPoint,
     solveHomography: solveHomography, applyH: applyH, invert3: invert3, makeCalibration: makeCalibration,
     DartDetector: DartDetector, DEFAULT_OPTS: DEFAULT_OPTS,
+    autoCalibrate: autoCalibrate, refineCalibration: refineCalibration, fitPoints: fitPoints, acMap: acMap,
     checkoutRoute: checkoutRoute, routeLabel: routeLabel,
     newGame: newGame, applyDart: applyDart, undoLast: undoLast, canUndo: canUndo, correctLast: correctLast,
     atcTarget: atcTarget, avgOf: avgOf,
