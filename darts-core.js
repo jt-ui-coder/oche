@@ -248,7 +248,7 @@
       this.lab = new Int32Array(N); this.stack = new Int32Array(N);
       this.mode = 'ready'; this.armed = true;
       this.calm = 0; this.evaluated = false; this.takeoutSeen = false;
-      this.captureNext = false; this.moving = false; this.bigChange = false;
+      this.captureNext = false; this.moving = false; this.bigChange = false; this.reason = '';
     }
     setThreshold(t) { this.opts.thr = t; }
     setDartLen(l) { this.opts.dartLen = l; }
@@ -258,7 +258,7 @@
     cancelTakeout() { this.mode = 'ready'; this.takeoutSeen = false; }
     beginTakeout() { this.mode = 'takeout'; this.takeoutSeen = false; this.calm = 0; this.evaluated = true; }
     status() {
-      return { mode: this.mode, armed: this.armed, moving: this.moving, takeoutSeen: this.takeoutSeen, bigChange: this.bigChange, hasRef: !!this.ref };
+      return { mode: this.mode, armed: this.armed, moving: this.moving, takeoutSeen: this.takeoutSeen, bigChange: this.bigChange, hasRef: !!this.ref, reason: this.reason };
     }
 
     // Bild einlesen: RGBA (Länge 4*N) oder Helligkeit (Länge N); je Kanal leicht geglättet
@@ -366,8 +366,11 @@
         if (m > thr) { strong++; mask[i] = 1; stack[sp++] = i; }
       }
       this.bigChange = false;
-      if (strong < o.minArea) return [];
-      if (strong / N > o.bigFrac) { this.bigChange = true; return [{ type: 'bigchange', frac: strong / N }]; }
+      this.reason = '';
+      if (strong < o.minArea) { this.reason = 'Veränderung zu klein'; return []; }
+      if (strong / N > o.bigFrac) { this.bigChange = true; this.reason = 'Bild hat sich stark verändert'; return [{ type: 'bigchange', frac: strong / N }]; }
+      // Seeds sichern, falls die Hysterese bei Bildrauschen ausufert
+      const seeds = strong;
       // 2) Hysterese: schwache Pixel, die an starke grenzen, gehören dazu (z.B. dunkle Teile neben dem hellen Flight)
       while (sp > 0) {
         const p = stack[--sp], x = p % w;
@@ -376,6 +379,10 @@
         if (p >= w && !mask[p - w] && dmap[p - w] > lo) { mask[p - w] = 1; stack[sp++] = p - w; }
         if (p < N - w && !mask[p + w] && dmap[p + w] > lo) { mask[p + w] = 1; stack[sp++] = p + w; }
       }
+      // Ausgeufert (verrauschtes Bild)? Dann nur die starken Pixel nehmen.
+      let grown = 0;
+      for (let i = 0; i < N; i++) grown += mask[i];
+      if (grown > 4 * seeds + 300) { for (let i = 0; i < N; i++) mask[i] = dmap[i] > thr ? 1 : 0; }
 
       const lab = this.lab, dmask = this.dmask, known = this.known;
       const mask2 = this.mask2 || (this.mask2 = new Uint8Array(N));
@@ -410,13 +417,13 @@
       const labA = new Int32Array(lab);
       let kept = 0;
       for (let i = 0; i < N; i++) { mask2[i] = mask[i] && keep[labA[i]] ? 1 : 0; kept += mask2[i]; }
-      if (kept < o.minArea) return [];
+      if (kept < o.minArea) { this.reason = 'Veränderung zu klein oder zu verstreut'; return []; }
       // 4) Teile eines Pfeils (Spitze, Barrel, Schaft, Flight) zu einem Bereich verbinden
       dilate(mask2, dmask, this.tmp, w, h, this._linkRadius());
       const pieces = label(dmask);
       let best = null;
       pieces.forEach(function (p) { if (p.raw >= o.minArea && p.raw <= o.maxFrac * N * 0.5 && (!best || p.raw > best.raw)) best = p; });
-      if (!best) return [];
+      if (!best) { this.reason = 'Veränderung hat keine Pfeilgröße'; return []; }
       const rawPix = [];
       for (let p = 0; p < N; p++) if (lab[p] === best.id && mask2[p]) rawPix.push(p);
 
@@ -452,7 +459,10 @@
       }
       const info = this._analyze(rawPix);
       // liegt die Spitze weit außerhalb der Scheibe, ist es kein Pfeil (Körper, Hand, Schatten): ignorieren
-      if (Math.hypot(info.board[0], info.board[1]) > o.maxRadiusMm) return [];
+      if (info.method === 'model' && Math.hypot(info.board[0], info.board[1]) > o.maxRadiusMm && info.visibleBoard && Math.hypot(info.visibleBoard[0], info.visibleBoard[1]) <= o.maxRadiusMm) {
+        info.board = info.visibleBoard; info.img = info.N; info.method = 'visible';   // Modell liegt daneben: sichtbare Spitze nehmen
+      }
+      if (Math.hypot(info.board[0], info.board[1]) > o.maxRadiusMm) { this.reason = 'Veränderung außerhalb der Scheibe (' + Math.round(Math.hypot(info.board[0], info.board[1])) + ' mm)'; this.rejected = info; return []; }
       this._setRef(false);
       fill(rawPix, 1);
       const d = scoreAt(info.board[0], info.board[1]);
@@ -538,7 +548,7 @@
           if (ext > 0 && dist >= o.hiddenTipMm && dist <= 100 && Math.hypot(Tm.board[0], Tm.board[1]) < 260) { tip = Tm; method = 'model'; }
         }
       }
-      return { img: tip.img, board: tip.board, method: method, ends: [Nv, F], N: Nv, F: F, model: Tm ? Tm.img : null, m: [mx, my], u: [ux, uy], elong: elong, widths: [w1, w2], flightIs: flightIs };
+      return { img: tip.img, board: tip.board, visibleBoard: Tvb, method: method, ends: [Nv, F], N: Nv, F: F, model: Tm ? Tm.img : null, m: [mx, my], u: [ux, uy], elong: elong, widths: [w1, w2], flightIs: flightIs };
     }
   }
 

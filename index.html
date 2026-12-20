@@ -953,6 +953,7 @@
     else if (s.mode === 'takeout') { txt = s.takeoutSeen ? 'Warte auf ruhiges Bild' : 'Pfeile ziehen'; cls = 'wait'; }
     else if (s.moving) { txt = 'Bewegung…'; cls = 'wait'; }
     else if (s.bigChange) { txt = 'Bild verändert'; cls = 'bad'; }
+    else if (s.reason) { txt = 'Bereit · verworfen: ' + s.reason; cls = 'wait'; }
     else { txt = 'Bereit'; cls = 'ready'; }
     if (chip.textContent !== txt) chip.textContent = txt;
     chip.className = 'chip ' + cls;
