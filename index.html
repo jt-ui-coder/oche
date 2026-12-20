@@ -289,6 +289,18 @@
   </div>
 </div>
 
+<div class="modal" id="measureModal" hidden>
+  <div class="sheet">
+    <h3>Pfeillänge einmessen</h3>
+    <p class="hint"><b>1.</b> Scheibe leer lassen, Hände aus dem Bild, dann auf „Leere Scheibe aufnehmen“.</p>
+    <button class="btn" id="mRef" type="button">Leere Scheibe aufnehmen</button>
+    <p class="hint"><b>2.</b> Einen Pfeil mit der Hand genau in die Mitte (Bull) stecken. Hand wegnehmen, kurz warten, dann „Messen“.</p>
+    <button class="btn primary" id="mGo" type="button" disabled>Messen</button>
+    <p class="hint" id="mMsg"></p>
+    <div class="row"><button class="btn" id="mClose" type="button">Schließen</button></div>
+  </div>
+</div>
+
 <div class="modal" id="menuModal" hidden>
   <div class="sheet">
     <h3>Menü</h3>
@@ -297,6 +309,13 @@
       <input type="range" id="thr" min="12" max="48" step="1">
       <p class="hint">Weiter links erkennt sie auch schwache Veränderungen. Weiter rechts ignoriert sie Bildrauschen. Standard ist die Mitte.</p>
     </div>
+    <div class="field" id="lenField">
+      <label for="dartLen">Pfeillänge (Spitze bis Flight-Ende): <b id="dartLenVal"></b> mm</label>
+      <input type="range" id="dartLen" min="100" max="200" step="1">
+      <p class="hint">Damit rechnet die App die Spitze aus, wenn der Pfeil sie im Bild verdeckt. Am besten einmessen.</p>
+      <button class="btn" id="measureBtn" type="button">Pfeillänge einmessen</button>
+    </div>
+    <label class="check"><input type="checkbox" id="diagChk"> Diagnose im Kamerabild anzeigen</label>
     <label class="check"><input type="checkbox" id="soundChk"> Ton bei erkanntem Pfeil</label>
     <label class="check"><input type="checkbox" id="speechChk"> Treffer und Punkte ansagen</label>
     <div class="row" id="camMenuRow">
@@ -337,7 +356,7 @@
   var LEVEL_NAMES = Core.BOT_LEVELS.map(function (l) { return l.name; });
   var settings = Object.assign({
     players: [{ name: 'Spieler 1', type: 'human', level: 0 }, { name: 'Bot Fortgeschritten', type: 'bot', level: 1 }],
-    mode: '501', doubleOut: true, useCam: true, thr: 26, sound: true, speech: true
+    mode: '501', doubleOut: true, useCam: true, thr: 26, sound: true, speech: true, dartLen: 140, diag: false
   }, store.get('oche.settings', {}));
   function saveSettings() { store.set('oche.settings', settings); }
 
@@ -541,7 +560,7 @@
     for (var i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
     if (state.screen === 'camera') drawCalView();
     else if (state.screen === 'game' && detector) {
-      handleEvents(detector.process(g));
+      handleEvents(detector.process(d));
       updateChip();
       if (!$('#gameView').hidden) drawGameView();
     }
@@ -570,7 +589,7 @@
     selIdx = calPts.length ? 0 : -1;
   }
   function saveCalPts() { if (calPts.length === 4 && cam.W) store.set('oche.cal', { pts: calPts.map(function (p) { return [p[0] / cam.W, p[1] / cam.H]; }) }); }
-  function currentCal() { return calPts.length === 4 ? Core.makeCalibration(calPts) : null; }
+  function currentCal() { return calPts.length === 4 ? Core.makeCalibration(calPts, cam.W, cam.H) : null; }
 
   function drawGrid(ctx, cal, alpha) {
     ctx.save(); ctx.lineWidth = Math.max(1, cam.W / 640); ctx.strokeStyle = 'rgba(239,230,204,' + alpha + ')';
@@ -737,10 +756,10 @@
   });
 
   /* ---------- Spiel ---------- */
-  var game = null, detector = null, botTimer = null, nextTimer = null, botMarks = [], camMarks = [], lastCfg = null, pickMode = null;
+  var lastInfo = null, lastInfoAt = 0, game = null, detector = null, botTimer = null, nextTimer = null, botMarks = [], camMarks = [], lastCfg = null, pickMode = null;
 
   function makeDetector(cal) {
-    detector = new Core.DartDetector(cam.W, cam.H, cal, { thr: settings.thr });
+    detector = new Core.DartDetector(cam.W, cam.H, cal, { thr: settings.thr, dartLen: settings.dartLen });
     detector.captureRef();
   }
   function modeText() {
@@ -872,7 +891,7 @@
   }
   function handleEvents(events) {
     events.forEach(function (e) {
-      if (e.type === 'dart') throwHuman(e.dart, { img: e.img });
+      if (e.type === 'dart') { lastInfo = e.info; lastInfoAt = Date.now(); throwHuman(e.dart, { img: e.img }); }
       else if (e.type === 'takeout') toast('Pfeile entfernt. Bereit.');
       else if (e.type === 'removed') toast('Pfeil entfernt.');
       else if (e.type === 'bigchange') toast('Das Bild hat sich stark verändert. Menü: Referenzbild neu.');
@@ -908,10 +927,23 @@
     ctx.drawImage(cam.work, 0, 0);
     var cal = detector && detector.cal;
     if (cal) drawGrid(ctx, cal, 0.35);
+    if (settings.diag && lastInfo) drawDiag(ctx, lastInfo);
     camMarks.forEach(function (m) {
       ctx.beginPath(); ctx.arc(m.img[0], m.img[1], Math.max(5, cam.W / 120), 0, 7);
       ctx.lineWidth = 2; ctx.strokeStyle = '#e6c36e'; ctx.stroke();
     });
+  }
+  function drawDiag(ctx, inf) {
+    function dot(p, col, r) { if (!p) return; ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 7); ctx.fillStyle = col; ctx.fill(); }
+    var L = 60;
+    ctx.lineWidth = 1.5; ctx.strokeStyle = '#6ec1e6'; ctx.beginPath();
+    ctx.moveTo(inf.m[0] - inf.u[0] * L, inf.m[1] - inf.u[1] * L); ctx.lineTo(inf.m[0] + inf.u[0] * L, inf.m[1] + inf.u[1] * L); ctx.stroke();
+    dot(inf.F, '#ffffff', 4);        // Flight-Ende
+    dot(inf.N, '#e66e6e', 4);        // sichtbare Spitze
+    dot(inf.model, '#e6c36e', 4);    // Modell-Spitze
+    dot(inf.img, '#5fe08a', 6);      // gewählte Spitze
+    ctx.font = '12px sans-serif'; ctx.fillStyle = '#fff';
+    ctx.fillText(inf.method === 'model' ? 'Spitze: Modell' : 'Spitze: sichtbar', 8, 16);
   }
   function updateChip() {
     var chip = $('#camChip'); if (chip.hidden || !detector) return;
@@ -968,10 +1000,30 @@
 
   /* Menü */
   $('#menuBtn').addEventListener('click', function () {
-    $('#thr').value = String(settings.thr); $('#soundChk').checked = settings.sound; $('#speechChk').checked = settings.speech;
+    $('#thr').value = String(settings.thr); $('#dartLen').value = String(settings.dartLen); $('#dartLenVal').textContent = settings.dartLen; $('#diagChk').checked = !!settings.diag; $('#lenField').hidden = !settings.useCam; $('#soundChk').checked = settings.sound; $('#speechChk').checked = settings.speech;
     $('#menuModal').hidden = false;
   });
   $('#thr').addEventListener('input', function () { settings.thr = +$('#thr').value; if (detector) detector.setThreshold(settings.thr); saveSettings(); });
+  $('#dartLen').addEventListener('input', function () { settings.dartLen = +$('#dartLen').value; $('#dartLenVal').textContent = settings.dartLen; if (detector) detector.setDartLen(settings.dartLen); saveSettings(); });
+  $('#diagChk').addEventListener('change', function () { settings.diag = $('#diagChk').checked; saveSettings(); });
+  /* Pfeillänge einmessen: Pfeil von Hand in den Bull stecken, aus dem Flight-Ende die Länge berechnen */
+  function closeMeasure() { $('#measureModal').hidden = true; if (detector) { detector.captureRef(); detector.cancelTakeout(); armDetectorForTurn(); } }
+  $('#measureBtn').addEventListener('click', function () {
+    if (!detector) return;
+    $('#menuModal').hidden = true; $('#mGo').disabled = true; $('#mMsg').textContent = '';
+    detector.arm(false); $('#measureModal').hidden = false;
+  });
+  $('#mRef').addEventListener('click', function () { detector.captureRef(true); $('#mGo').disabled = false; $('#mMsg').textContent = 'Leere Scheibe aufgenommen.'; });
+  $('#mGo').addEventListener('click', function () {
+    var info = detector.measure();
+    if (!info) { $('#mMsg').textContent = 'Kein Pfeil gesehen. Pfeil in den Bull stecken, Hand wegnehmen, kurz warten und noch einmal.'; return; }
+    var r = Core.solveLength(detector.cal.cam, info.F);
+    if (r.dist > 12 || r.L < 90 || r.L > 230) { $('#mMsg').textContent = 'Das Ergebnis ist unplausibel (' + Math.round(r.L) + ' mm). Steckt der Pfeil im Bull und ist das Flight-Ende im Bild?'; return; }
+    settings.dartLen = Math.round(r.L); detector.setDartLen(settings.dartLen); saveSettings();
+    $('#mMsg').textContent = 'Gemessen: ' + settings.dartLen + ' mm. Jetzt den Pfeil entfernen und schließen.';
+    detector.beginTakeout();
+  });
+  $('#mClose').addEventListener('click', closeMeasure);
   $('#soundChk').addEventListener('change', function () { settings.sound = $('#soundChk').checked; saveSettings(); });
   $('#speechChk').addEventListener('change', function () { settings.speech = $('#speechChk').checked; if (!settings.speech && 'speechSynthesis' in window) speechSynthesis.cancel(); saveSettings(); });
   $('#menuClose').addEventListener('click', function () { $('#menuModal').hidden = true; });

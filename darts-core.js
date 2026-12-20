@@ -100,8 +100,59 @@
             C * k, -(a * h - b * g) * k, (a * e - b * d) * k];
   }
 
-  // imgPts: vier Bildpunkte [x,y] (Arbeitsauflösung) in der Reihenfolge von CAL_ANGLES
-  function makeCalibration(imgPts) {
+
+  /* ---------- Kameramodell aus der Kalibrierung ---------- */
+  function v3cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function v3dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  // Aus der Scheibenabbildung H (mm -> Pixel) Brennweite, Lage der Scheibe und Normale schätzen.
+  // Annahme: quadratische Pixel, Hauptpunkt in der Bildmitte.
+  function buildCam(H, w, h) {
+    const cx = w / 2, cy = h / 2;
+    const c1 = [H[0] - cx * H[6], H[3] - cy * H[6], H[6]];
+    const c2 = [H[1] - cx * H[7], H[4] - cy * H[7], H[7]];
+    const c3 = [H[2] - cx * H[8], H[5] - cy * H[8], H[8]];
+    const a1 = c1[0] * c2[0] + c1[1] * c2[1], b1 = c1[2] * c2[2];
+    const a2 = c1[0] * c1[0] + c1[1] * c1[1] - c2[0] * c2[0] - c2[1] * c2[1], b2 = c1[2] * c1[2] - c2[2] * c2[2];
+    const den = b1 * b1 + b2 * b2;
+    let f = 0;
+    if (den > 1e-18) { const f2 = -(a1 * b1 + a2 * b2) / den; if (f2 > 0) f = Math.sqrt(f2); }
+    let guessed = false;
+    if (!(f > 0.35 * w && f < 5 * w)) { f = 0.9 * w; guessed = true; }
+    const m1 = [c1[0] / f, c1[1] / f, c1[2]], m2 = [c2[0] / f, c2[1] / f, c2[2]], m3 = [c3[0] / f, c3[1] / f, c3[2]];
+    const lam = (Math.hypot(m1[0], m1[1], m1[2]) + Math.hypot(m2[0], m2[1], m2[2])) / 2;
+    const r1 = m1.map(function (v) { return v / lam; }), r2 = m2.map(function (v) { return v / lam; }), t = m3.map(function (v) { return v / lam; });
+    let n = v3cross(r1, r2);
+    const nl = Math.hypot(n[0], n[1], n[2]);
+    n = n.map(function (v) { return v / nl; });
+    if (v3dot(n, t) > 0) n = n.map(function (v) { return -v; });   // n zeigt von der Scheibe zur Kamera
+    return { f: f, cx: cx, cy: cy, r1: r1, r2: r2, t: t, n: n, guessed: guessed };
+  }
+  // Bildpunkt eines Punktes, der z mm senkrecht über der Scheibenstelle (X,Y) liegt
+  function liftPoint(cam, X, Y, z) {
+    const P = [cam.r1[0] * X + cam.r2[0] * Y + cam.t[0] + cam.n[0] * z,
+               cam.r1[1] * X + cam.r2[1] * Y + cam.t[1] + cam.n[1] * z,
+               cam.r1[2] * X + cam.r2[2] * Y + cam.t[2] + cam.n[2] * z];
+    return [cam.f * P[0] / P[2] + cam.cx, cam.f * P[1] / P[2] + cam.cy];
+  }
+  // Scheibenstelle (mm), über der ein Punkt in Höhe L im Bild bei F erscheint
+  function footFromTop(cam, F, L) {
+    const tz = [cam.t[0] + cam.n[0] * L, cam.t[1] + cam.n[1] * L, cam.t[2] + cam.n[2] * L], r1 = cam.r1, r2 = cam.r2, f = cam.f;
+    const Hl = [f * r1[0] + cam.cx * r1[2], f * r2[0] + cam.cx * r2[2], f * tz[0] + cam.cx * tz[2],
+                f * r1[1] + cam.cy * r1[2], f * r2[1] + cam.cy * r2[2], f * tz[1] + cam.cy * tz[2],
+                r1[2], r2[2], tz[2]];
+    const Hi = invert3(Hl);
+    return Hi ? applyH(Hi, F[0], F[1]) : null;
+  }
+  // Höhe z (mm) über dem Bull (0,0), bei der der Punkt im Bild bei F erscheint = Pfeillänge
+  function solveLength(cam, F) {
+    let bz = 0, bd = Infinity;
+    for (let z = 30; z <= 330; z += 1) { const p = liftPoint(cam, 0, 0, z), d = Math.hypot(p[0] - F[0], p[1] - F[1]); if (d < bd) { bd = d; bz = z; } }
+    for (let z = bz - 1; z <= bz + 1; z += 0.1) { const p = liftPoint(cam, 0, 0, z), d = Math.hypot(p[0] - F[0], p[1] - F[1]); if (d < bd) { bd = d; bz = z; } }
+    return { L: bz, dist: bd };
+  }
+
+  // imgPts: vier Bildpunkte [x,y] (Arbeitsauflösung) in der Reihenfolge von CAL_ANGLES; w,h: Bildgröße (für das Kameramodell)
+  function makeCalibration(imgPts, w, h) {
     if (!imgPts || imgPts.length !== 4) return null;
     const boardPts = CAL_ANGLES.map(function (a) {
       const t = a * Math.PI / 180;
@@ -124,7 +175,9 @@
     const gl = Math.hypot(Hb[6], Hb[7]);
     const rel = gl * 170 / Hb[8];
     const camDir = rel > 0.04 ? [-Hb[6] / gl, -Hb[7] / gl] : null;
-    return { Hb2i: Hb, Hi2b: Hi, camDir: camDir };
+    const cal = { Hb2i: Hb, Hi2b: Hi, camDir: camDir };
+    if (w && h) cal.cam = buildCam(Hb, w, h);
+    return cal;
   }
 
   /* ---------- Bildverarbeitung ---------- */
@@ -168,25 +221,37 @@
     takeoutFrac: 0.004,  // Bewegung, die als Hand an der Scheibe zählt
     minArea: 70,         // Mindestgröße eines Pfeils in Pixeln
     maxFrac: 0.05,       // größere Flächen sind kein Pfeil
-    bigFrac: 0.10        // so viel Veränderung = Licht/Kamera verändert
+    bigFrac: 0.10,       // so viel Veränderung = Licht/Kamera verändert
+    loFrac: 0.5,         // schwache Pixel (Anteil von thr) zählen mit, wenn sie an starke grenzen
+    tipMode: 'fusion',   // 'visible' = nur sichtbare Spitze, 'fusion' = Modell wenn die Spitze verdeckt ist
+    dartLen: 140,        // Höhe des Flight-Endes über der Scheibe in mm
+    maxRadiusMm: 185,    // Veränderungen weiter außen sind kein Pfeil in der Scheibe (Körper, Hand, Schatten)
+    driftEvery: 5,       // bei ruhigem Bild alle n Bilder das Referenzbild an langsame Lichtänderung anpassen
+    hiddenTipMm: 7       // so weit muss das Modell von der sichtbaren Spitze abweichen
   };
 
   class DartDetector {
     constructor(w, h, cal, opts) {
       this.w = w; this.h = h; this.N = w * h;
       this.cal = cal;
+      if (!cal.cam) cal.cam = buildCam(cal.Hb2i, w, h);
       this.opts = Object.assign({}, DEFAULT_OPTS, opts || {});
       const N = this.N;
-      this.cur = new Uint8Array(N); this.prev = new Uint8Array(N); this.ref = null;
+      this.cur = new Uint8Array(N); this.prev = new Uint8Array(N); this.ref = null; this.emptyRef = null;
+      this.curC = [new Uint8Array(N), new Uint8Array(N), new Uint8Array(N)];
+      this.refC = [new Uint8Array(N), new Uint8Array(N), new Uint8Array(N)];
+      this.emptyC = [new Uint8Array(N), new Uint8Array(N), new Uint8Array(N)];
+      this.raw = new Uint8Array(N); this.dmap = new Uint8Array(N);
       this.tmp = new Uint8Array(N); this.mask = new Uint8Array(N); this.dmask = new Uint8Array(N);
       this.known = new Uint8Array(N);
-      this.emptyRef = null; this.captureEmpty = true;
+      this.captureEmpty = true;
       this.lab = new Int32Array(N); this.stack = new Int32Array(N);
       this.mode = 'ready'; this.armed = true;
       this.calm = 0; this.evaluated = false; this.takeoutSeen = false;
       this.captureNext = false; this.moving = false; this.bigChange = false;
     }
     setThreshold(t) { this.opts.thr = t; }
+    setDartLen(l) { this.opts.dartLen = l; }
     arm(on) { this.armed = !!on; this.evaluated = false; }
     // isEmpty=false: Pfeile stecken noch in der Scheibe (z.B. nach manuellem Eintippen)
     captureRef(isEmpty) { this.captureNext = true; this.captureEmpty = isEmpty !== false; }
@@ -196,14 +261,36 @@
       return { mode: this.mode, armed: this.armed, moving: this.moving, takeoutSeen: this.takeoutSeen, bigChange: this.bigChange, hasRef: !!this.ref };
     }
 
-    // gray: Uint8Array w*h (Helligkeit). Gibt eine Liste von Ereignissen zurück.
-    process(gray) {
-      const w = this.w, h = this.h, N = this.N, o = this.opts;
-      blur3(gray, this.cur, this.tmp, w, h);
+    // Bild einlesen: RGBA (Länge 4*N) oder Helligkeit (Länge N); je Kanal leicht geglättet
+    _ingest(frame) {
+      const N = this.N, w = this.w, h = this.h;
+      if (frame.length === 4 * N) {
+        for (let c = 0; c < 3; c++) {
+          const raw = this.raw;
+          for (let i = 0, j = c; i < N; i++, j += 4) raw[i] = frame[j];
+          blur3(raw, this.curC[c], this.tmp, w, h);
+        }
+        const R_ = this.curC[0], G_ = this.curC[1], B_ = this.curC[2], cur = this.cur;
+        for (let i = 0; i < N; i++) cur[i] = (R_[i] * 77 + G_[i] * 150 + B_[i] * 29) >> 8;
+      } else {
+        blur3(frame, this.cur, this.tmp, w, h);
+        for (let c = 0; c < 3; c++) this.curC[c].set(this.cur);
+      }
+    }
+    _setRef(toEmpty) {
+      if (!this.ref) { this.ref = new Uint8Array(this.N); this.emptyRef = new Uint8Array(this.N); }
+      this.ref.set(this.cur);
+      for (let c = 0; c < 3; c++) this.refC[c].set(this.curC[c]);
+      if (toEmpty) { this.emptyRef.set(this.cur); for (let c = 0; c < 3; c++) this.emptyC[c].set(this.curC[c]); this.hasEmpty = true; }
+    }
+
+    // frame: RGBA (Uint8ClampedArray, 4*w*h) oder Helligkeit (Uint8Array, w*h). Gibt eine Liste von Ereignissen zurück.
+    process(frame) {
+      const N = this.N, o = this.opts;
+      this._ingest(frame);
       const cur = this.cur;
       if (!this.ref || this.captureNext) {
-        this.ref = new Uint8Array(cur);
-        if (this.captureEmpty || !this.emptyRef) this.emptyRef = new Uint8Array(cur);
+        this._setRef(this.captureEmpty || !this.hasEmpty);
         this.prev.set(cur);
         this.known.fill(0);
         this.captureNext = false; this.mode = 'ready'; this.takeoutSeen = false;
@@ -223,16 +310,33 @@
       if (this.mode === 'takeout') {
         if (frac > o.takeoutFrac) this.takeoutSeen = true;
         if (this.takeoutSeen && this.calm >= o.calmFrames) {
-          this.ref.set(cur); this.known.fill(0);
-          if (!this.emptyRef) this.emptyRef = new Uint8Array(cur); else this.emptyRef.set(cur);
+          this._setRef(true); this.known.fill(0);
           this.mode = 'ready'; this.evaluated = false; this.bigChange = false;
           events.push({ type: 'takeout' });
         }
         return events;
       }
+      if (this.evaluated && this.calm >= o.calmFrames && this.calm % o.driftEvery === 0) this._drift();
       if (!this.armed || this.moving || this.calm < o.calmFrames || this.evaluated) return events;
       this.evaluated = true;
-      return this._evaluate();
+      return this._evaluate(false);
+    }
+
+    // Referenzbild folgt langsamer Lichtänderung (1 Stufe je Schritt), aber nur dort, wo wenig anders ist
+    _drift() {
+      const N = this.N, thr = this.opts.thr, cc = this.curC, rc = this.refC, ref = this.ref;
+      for (let c = 0; c < 3; c++) {
+        const a = cc[c], b = rc[c];
+        for (let i = 0; i < N; i++) { const d = a[i] - b[i]; if (d !== 0 && d < thr && d > -thr) b[i] += d > 0 ? 1 : -1; }
+      }
+      for (let i = 0; i < N; i++) { const d = this.cur[i] - ref[i]; if (d !== 0 && d < thr && d > -thr) ref[i] += d > 0 ? 1 : -1; }
+    }
+
+    // Misst den Pfeil im aktuellen Bild gegenüber dem Referenzbild, ohne etwas zu verändern (zum Einmessen).
+    measure() {
+      if (!this.ref) return null;
+      const ev = this._evaluate(true);
+      return ev && ev[0] && ev[0].type === 'measure' ? ev[0].info : null;
     }
 
     _linkRadius() {
@@ -246,64 +350,77 @@
       return Math.max(3, Math.min(25, Math.round(0.12 * rb)));
     }
 
-    _evaluate() {
-      const w = this.w, h = this.h, N = this.N, o = this.opts;
-      const cur = this.cur, ref = this.ref, mask = this.mask, thr = o.thr;
-      let sum = 0;
-      for (let i = 0; i < N; i++) sum += cur[i] - ref[i];
-      const off = Math.round(sum / N);
-      let cnt = 0;
+    _evaluate(measureOnly) {
+      const w = this.w, h = this.h, N = this.N, o = this.opts, thr = o.thr;
+      const mask = this.mask, dmap = this.dmap, curC = this.curC, refC = this.refC, stack = this.stack;
+      // 1) Farbunterschied je Pixel (größter Unterschied der drei Kanäle, nach Abzug der Gesamthelligkeits-Änderung)
+      const off = [0, 0, 0];
+      for (let c = 0; c < 3; c++) { let s = 0; const a = curC[c], b = refC[c]; for (let i = 0; i < N; i++) s += a[i] - b[i]; off[c] = Math.round(s / N); }
+      const lo = Math.max(8, Math.round(o.loFrac * thr));
+      let strong = 0, sp = 0;
+      mask.fill(0);
       for (let i = 0; i < N; i++) {
-        const d = cur[i] - ref[i] - off;
-        if (d > thr || d < -thr) { mask[i] = 1; cnt++; } else mask[i] = 0;
+        let m = 0;
+        for (let c = 0; c < 3; c++) { let d = curC[c][i] - refC[c][i] - off[c]; if (d < 0) d = -d; if (d > m) m = d; }
+        dmap[i] = m > 255 ? 255 : m;
+        if (m > thr) { strong++; mask[i] = 1; stack[sp++] = i; }
       }
       this.bigChange = false;
-      if (cnt < o.minArea) return [];
-      if (cnt / N > o.bigFrac) { this.bigChange = true; return [{ type: 'bigchange', frac: cnt / N }]; }
+      if (strong < o.minArea) return [];
+      if (strong / N > o.bigFrac) { this.bigChange = true; return [{ type: 'bigchange', frac: strong / N }]; }
+      // 2) Hysterese: schwache Pixel, die an starke grenzen, gehören dazu (z.B. dunkle Teile neben dem hellen Flight)
+      while (sp > 0) {
+        const p = stack[--sp], x = p % w;
+        if (x > 0 && !mask[p - 1] && dmap[p - 1] > lo) { mask[p - 1] = 1; stack[sp++] = p - 1; }
+        if (x < w - 1 && !mask[p + 1] && dmap[p + 1] > lo) { mask[p + 1] = 1; stack[sp++] = p + 1; }
+        if (p >= w && !mask[p - w] && dmap[p - w] > lo) { mask[p - w] = 1; stack[sp++] = p - w; }
+        if (p < N - w && !mask[p + w] && dmap[p + w] > lo) { mask[p + w] = 1; stack[sp++] = p + w; }
+      }
 
-      const lab = this.lab, dmask = this.dmask, known = this.known, stack = this.stack;
-      const label = function (m, minPix) {
-        // Zusammenhängende Bereiche in m (mit lab als Ergebnis); liefert Liste {id, raw, dil}
+      const lab = this.lab, dmask = this.dmask, known = this.known;
+      const mask2 = this.mask2 || (this.mask2 = new Uint8Array(N));
+      const label = function (m) {
         lab.fill(0);
         const list = [];
         let id = 0;
         for (let s = 0; s < N; s++) {
           if (!m[s] || lab[s]) continue;
           id++;
-          let sp = 0, raw = 0, dil = 0;
-          stack[sp++] = s; lab[s] = id;
-          while (sp > 0) {
-            const p = stack[--sp];
+          let sp2 = 0, raw = 0, dil = 0;
+          stack[sp2++] = s; lab[s] = id;
+          while (sp2 > 0) {
+            const p = stack[--sp2];
             dil++; if (mask2[p]) raw++;
             const x = p % w;
-            if (x > 0 && m[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack[sp++] = p - 1; }
-            if (x < w - 1 && m[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack[sp++] = p + 1; }
-            if (p >= w && m[p - w] && !lab[p - w]) { lab[p - w] = id; stack[sp++] = p - w; }
-            if (p < N - w && m[p + w] && !lab[p + w]) { lab[p + w] = id; stack[sp++] = p + w; }
+            if (x > 0 && m[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack[sp2++] = p - 1; }
+            if (x < w - 1 && m[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack[sp2++] = p + 1; }
+            if (p >= w && m[p - w] && !lab[p - w]) { lab[p - w] = id; stack[sp2++] = p - w; }
+            if (p < N - w && m[p + w] && !lab[p + w]) { lab[p + w] = id; stack[sp2++] = p + w; }
           }
           list.push({ id: id, raw: raw, dil: dil });
         }
         return list;
       };
-      // A) feine Bereiche finden, kleine Sprenkel verwerfen
-      const mask2 = this.mask2 || (this.mask2 = new Uint8Array(N));
+      // 3) feine Bereiche finden, kleine Sprenkel verwerfen
       mask2.set(mask);
       dilate(mask, dmask, this.tmp, w, h, 2);
-      const piecesA = label(dmask, 0);
+      const piecesA = label(dmask);
       const keep = new Uint8Array(piecesA.length + 2);
       piecesA.forEach(function (p) { if (p.raw >= 12) keep[p.id] = 1; });
       const labA = new Int32Array(lab);
       let kept = 0;
       for (let i = 0; i < N; i++) { mask2[i] = mask[i] && keep[labA[i]] ? 1 : 0; kept += mask2[i]; }
       if (kept < o.minArea) return [];
-      // B) Teile eines Pfeils (Barrel, Schaft, Flight) zu einem Bereich verbinden
+      // 4) Teile eines Pfeils (Spitze, Barrel, Schaft, Flight) zu einem Bereich verbinden
       dilate(mask2, dmask, this.tmp, w, h, this._linkRadius());
-      const pieces = label(dmask, 0);
+      const pieces = label(dmask);
       let best = null;
       pieces.forEach(function (p) { if (p.raw >= o.minArea && p.raw <= o.maxFrac * N * 0.5 && (!best || p.raw > best.raw)) best = p; });
       if (!best) return [];
       const rawPix = [];
       for (let p = 0; p < N; p++) if (lab[p] === best.id && mask2[p]) rawPix.push(p);
+
+      if (measureOnly) return [{ type: 'measure', info: this._analyze(rawPix) }];
 
       const fill = function (pix, v) {
         for (let k = 0; k < pix.length; k++) {
@@ -315,70 +432,113 @@
       let kn = 0;
       for (let k = 0; k < rawPix.length; k++) if (known[rawPix[k]]) kn++;
       let backToEmpty = false;
-      if (this.emptyRef) {
+      if (this.hasEmpty) {
         // Sieht die Stelle wieder aus wie die leere Scheibe? Dann wurde ein Pfeil entfernt.
-        const er = this.emptyRef;
-        let s2 = 0;
-        for (let i = 0; i < N; i++) s2 += cur[i] - er[i];
-        const off2 = Math.round(s2 / N);
+        const ec = this.emptyC, off2 = [0, 0, 0];
+        for (let c = 0; c < 3; c++) { let s = 0; for (let i = 0; i < N; i++) s += curC[c][i] - ec[c][i]; off2[c] = Math.round(s / N); }
         let acc = 0;
-        for (let k = 0; k < rawPix.length; k++) acc += Math.abs(cur[rawPix[k]] - er[rawPix[k]] - off2);
+        for (let k = 0; k < rawPix.length; k++) {
+          const i = rawPix[k]; let m = 0;
+          for (let c = 0; c < 3; c++) { let d = curC[c][i] - ec[c][i] - off2[c]; if (d < 0) d = -d; if (d > m) m = d; }
+          acc += m;
+        }
         backToEmpty = acc / rawPix.length < 0.45 * thr;
       }
       if (backToEmpty || kn / rawPix.length > 0.5) {
         // Ein bekannter Pfeil wurde herausgezogen
-        ref.set(cur);
+        this._setRef(false);
         fill(rawPix, 0);
         return [{ type: 'removed' }];
       }
-      const tip = this._findTip(rawPix);
-      ref.set(cur);
+      const info = this._analyze(rawPix);
+      // liegt die Spitze weit außerhalb der Scheibe, ist es kein Pfeil (Körper, Hand, Schatten): ignorieren
+      if (Math.hypot(info.board[0], info.board[1]) > o.maxRadiusMm) return [];
+      this._setRef(false);
       fill(rawPix, 1);
-      const d = scoreAt(tip.board[0], tip.board[1]);
-      return [{ type: 'dart', dart: d, board: tip.board, img: tip.img, ends: tip.ends, elong: tip.elong, area: best.raw }];
+      const d = scoreAt(info.board[0], info.board[1]);
+      return [{ type: 'dart', dart: d, board: info.board, img: info.img, ends: info.ends, elong: info.elong, area: best.raw, info: info }];
     }
 
-    _findTip(pix) {
-      const w = this.w, n = pix.length;
+    // Achse, Flight-Ende und Spitze des Pfeils bestimmen
+    _analyze(pix) {
+      const w = this.w, n = pix.length, cal = this.cal, o = this.opts;
+      const xs = new Float64Array(n), ys = new Float64Array(n);
       let mx = 0, my = 0;
-      for (let k = 0; k < n; k++) { mx += pix[k] % w; my += (pix[k] / w) | 0; }
+      for (let k = 0; k < n; k++) { xs[k] = pix[k] % w; ys[k] = (pix[k] / w) | 0; mx += xs[k]; my += ys[k]; }
       mx /= n; my /= n;
       let sxx = 0, sxy = 0, syy = 0;
-      for (let k = 0; k < n; k++) {
-        const dx = (pix[k] % w) - mx, dy = ((pix[k] / w) | 0) - my;
-        sxx += dx * dx; sxy += dx * dy; syy += dy * dy;
-      }
+      for (let k = 0; k < n; k++) { const dx = xs[k] - mx, dy = ys[k] - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
       sxx /= n; sxy /= n; syy /= n;
       const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
-      const ux = Math.cos(th), uy = Math.sin(th);
+      let ux = Math.cos(th), uy = Math.sin(th);
       const tr = sxx + syy, dt = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) / 4 + sxy * sxy));
-      const l1 = tr / 2 + dt, l2 = Math.max(1e-6, tr / 2 - dt);
-      let tmin = Infinity, tmax = -Infinity;
-      const ts = new Float64Array(n);
-      for (let k = 0; k < n; k++) {
-        const t = ((pix[k] % w) - mx) * ux + (((pix[k] / w) | 0) - my) * uy;
-        ts[k] = t;
-        if (t < tmin) tmin = t;
-        if (t > tmax) tmax = t;
+      const elong = Math.sqrt((tr / 2 + dt) / Math.max(1e-6, tr / 2 - dt));
+      const ts = new Float64Array(n), ss = new Float64Array(n);
+      let tmin = 0, tmax = 0, nb = 2, cnt = null;
+      const project = function () {
+        const nx = -uy, ny = ux;
+        tmin = Infinity; tmax = -Infinity;
+        for (let k = 0; k < n; k++) {
+          const dx = xs[k] - mx, dy = ys[k] - my;
+          ts[k] = dx * ux + dy * uy; ss[k] = dx * nx + dy * ny;
+          if (ts[k] < tmin) tmin = ts[k];
+          if (ts[k] > tmax) tmax = ts[k];
+        }
+        nb = Math.max(2, Math.floor((tmax - tmin) / 2) + 1);
+        cnt = new Float64Array(nb);
+        const sum = new Float64Array(nb);
+        for (let k = 0; k < n; k++) { const b = Math.min(nb - 1, Math.floor((ts[k] - tmin) / 2)); cnt[b]++; sum[b] += ss[k]; }
+        return sum;
+      };
+      // Achse über die Mittelpunkte der Querschnitte (der breite Flight zieht die Hauptachse sonst schief)
+      for (let pass = 0; pass < 2; pass++) {
+        const sum = project();
+        let Sw = 0, St = 0, Ss = 0, Stt = 0, Sts = 0;
+        for (let b = 0; b < nb; b++) if (cnt[b] >= 2) { const t = tmin + 2 * b + 1, s = sum[b] / cnt[b]; Sw++; St += t; Ss += s; Stt += t * t; Sts += t * s; }
+        const det = Sw * Stt - St * St;
+        if (Sw >= 3 && Math.abs(det) > 1e-9) {
+          const bs = (Sw * Sts - St * Ss) / det, a = (Ss - bs * St) / Sw, nx = -uy, ny = ux;
+          const vx = ux + bs * nx, vy = uy + bs * ny, l = Math.hypot(vx, vy);
+          mx += a * nx; my += a * ny; ux = vx / l; uy = vy / l;
+        }
       }
+      project();
+      // breites Ende = Flight
+      const q = Math.max(1, Math.floor(nb * 0.25));
+      let w1 = 0, w2 = 0;
+      for (let b = 0; b < q; b++) w1 += cnt[b];
+      for (let b = nb - q; b < nb; b++) w2 += cnt[b];
+      w1 /= q; w2 /= q;
       const band = 3;
-      let a = [0, 0, 0], b = [0, 0, 0];
+      const a = [0, 0, 0], b2 = [0, 0, 0];
       for (let k = 0; k < n; k++) {
-        const x = pix[k] % w, y = (pix[k] / w) | 0;
-        if (ts[k] <= tmin + band) { a[0] += x; a[1] += y; a[2]++; }
-        if (ts[k] >= tmax - band) { b[0] += x; b[1] += y; b[2]++; }
+        if (ts[k] <= tmin + band) { a[0] += xs[k]; a[1] += ys[k]; a[2]++; }
+        if (ts[k] >= tmax - band) { b2[0] += xs[k]; b2[1] += ys[k]; b2[2]++; }
       }
-      const e1 = [a[0] / a[2], a[1] / a[2]], e2 = [b[0] / b[2], b[1] / b[2]];
-      const cal = this.cal;
-      const b1 = applyH(cal.Hi2b, e1[0], e1[1]), b2 = applyH(cal.Hi2b, e2[0], e2[1]);
-      let pick;
-      if (cal.camDir) {
-        pick = (b1[0] * cal.camDir[0] + b1[1] * cal.camDir[1]) >= (b2[0] * cal.camDir[0] + b2[1] * cal.camDir[1]) ? 1 : 2;
-      } else {
-        const c = applyH(cal.Hb2i, 0, 0);
-        pick = Math.hypot(e1[0] - c[0], e1[1] - c[1]) <= Math.hypot(e2[0] - c[0], e2[1] - c[1]) ? 1 : 2;
+      const e1 = [a[0] / a[2], a[1] / a[2]], e2 = [b2[0] / b2[2], b2[1] / b2[2]];
+      const bd1 = applyH(cal.Hi2b, e1[0], e1[1]), bd2 = applyH(cal.Hi2b, e2[0], e2[1]);
+      let flightIs;   // welches Ende ist der Flight (1 oder 2)
+      if (w1 > 1.35 * w2) flightIs = 1;
+      else if (w2 > 1.35 * w1) flightIs = 2;
+      else if (cal.camDir) flightIs = (bd1[0] * cal.camDir[0] + bd1[1] * cal.camDir[1]) >= (bd2[0] * cal.camDir[0] + bd2[1] * cal.camDir[1]) ? 2 : 1;
+      else { const c = applyH(cal.Hb2i, 0, 0); flightIs = Math.hypot(e1[0] - c[0], e1[1] - c[1]) <= Math.hypot(e2[0] - c[0], e2[1] - c[1]) ? 2 : 1; }
+      const Nv = flightIs === 1 ? e2 : e1, F = flightIs === 1 ? e1 : e2;     // Nv: sichtbares Spitzenende
+      const Tvb = flightIs === 1 ? bd2 : bd1;
+      let tip = { img: Nv, board: Tvb }, method = 'visible', Tm = null;
+      if (o.tipMode !== 'visible' && cal.cam) {
+        const foot = footFromTop(cal.cam, F, o.dartLen);
+        if (foot && isFinite(foot[0]) && isFinite(foot[1])) {
+          const hi = applyH(cal.Hb2i, foot[0], foot[1]);
+          const s = (hi[0] - mx) * ux + (hi[1] - my) * uy;
+          const ti = [mx + ux * s, my + uy * s];
+          Tm = { img: ti, board: applyH(cal.Hi2b, ti[0], ti[1]) };
+          const sN = (Nv[0] - mx) * ux + (Nv[1] - my) * uy, sF = (F[0] - mx) * ux + (F[1] - my) * uy;
+          const dir = sN >= sF ? 1 : -1, ext = (s - sN) * dir;           // >0: Modell liegt jenseits der sichtbaren Spitze
+          const dist = Math.hypot(Tm.board[0] - Tvb[0], Tm.board[1] - Tvb[1]);
+          if (ext > 0 && dist >= o.hiddenTipMm && dist <= 100 && Math.hypot(Tm.board[0], Tm.board[1]) < 260) { tip = Tm; method = 'model'; }
+        }
       }
-      return { img: pick === 1 ? e1 : e2, board: pick === 1 ? b1 : b2, ends: [e1, e2], elong: Math.sqrt(l1 / l2) };
+      return { img: tip.img, board: tip.board, method: method, ends: [Nv, F], N: Nv, F: F, model: Tm ? Tm.img : null, m: [mx, my], u: [ux, uy], elong: elong, widths: [w1, w2], flightIs: flightIs };
     }
   }
 
@@ -845,6 +1005,7 @@
     makeDart: makeDart, scoreAt: scoreAt, dartLabel: dartLabel, aimPoint: aimPoint,
     solveHomography: solveHomography, applyH: applyH, invert3: invert3, makeCalibration: makeCalibration,
     DartDetector: DartDetector, DEFAULT_OPTS: DEFAULT_OPTS,
+    buildCam: buildCam, liftPoint: liftPoint, footFromTop: footFromTop, solveLength: solveLength,
     autoCalibrate: autoCalibrate, refineCalibration: refineCalibration, fitPoints: fitPoints, acMap: acMap,
     checkoutRoute: checkoutRoute, routeLabel: routeLabel,
     newGame: newGame, applyDart: applyDart, undoLast: undoLast, canUndo: canUndo, correctLast: correctLast,
